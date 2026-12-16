@@ -1,0 +1,7 @@
+*
+!Dockerfile
+!domain.py
+!service.py
+!versions.py
+!dashboard/
+!dashboard/**
