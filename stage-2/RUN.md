@@ -24,15 +24,19 @@ uses that file for both signing and verification. Use a private channel to trans
 store the key.
 
 To migrate a Stage 1 fleet, obtain its genuine signed export and separately provision its
-`exposure.sqlite3.export-key` from the Stage 1 data directory. Start the Stage 2 receiver
-with that file mounted as its trusted key.
+`exposure.sqlite3.export-key` from the Stage 1 data directory. Run the following from the
+directory containing `stage1.export-key` and `stage1-export.json`. The detached Stage 2
+receiver listens on loopback port 8081, and the import starts after the health check succeeds.
 
 ```sh
-docker run --name exposure-stage-2-migration -e PORT=8080 -p 8080:8080 \
+docker run -d --name exposure-stage-2-migration -e PORT=8080 -p 127.0.0.1:8081:8080 \
   --mount type=bind,source="$(pwd)/stage1.export-key",target=/trust/stage1.export-key,readonly \
-  -e EXPOSURE_EXPORT_KEY_FILE=/trust/stage1.export-key exposure-stage-2
-curl --fail -H 'Content-Type: application/json' --data-binary @stage1-export.json \
-  http://localhost:8080/_test/import
+  -e EXPOSURE_EXPORT_KEY_FILE=/trust/stage1.export-key exposure-stage-2 && \
+curl --fail --silent --show-error --retry 60 --retry-all-errors --retry-delay 1 \
+  --retry-max-time 60 --max-time 2 http://127.0.0.1:8081/health && \
+curl --fail --silent --show-error --max-time 15 \
+  -H 'Content-Type: application/json' --data-binary @stage1-export.json \
+  http://127.0.0.1:8081/_test/import
 ```
 
 The migrated packages use the `plain` ecosystem. Retries of Stage 1 requests retain their

@@ -17,10 +17,19 @@ const summaryKeys = {
 };
 let activeToken = null;
 let pending = null;
+const tokenEncoder = new TextEncoder();
 
 async function read(path, token, signal) {
+  // Fetch accepts header bytes represented as a string with one code unit per byte.
+  const tokenBytes = Array.from(tokenEncoder.encode(token), byte => String.fromCharCode(byte)).join("");
+  const headers = { Authorization: `Bearer ${tokenBytes}` };
+  if (/[\x00-\x1f\x7f]| $/.test(tokenBytes)) {
+    // Fetch normalizes terminal spaces and cannot send all control bytes literally.
+    headers.Authorization = `Bearer ${btoa(tokenBytes)}`;
+    headers["X-Exposure-Token-Encoding"] = "base64";
+  }
   const response = await fetch(path, {
-    headers: { Authorization: `Bearer ${token}` },
+    headers,
     cache: "no-store",
     signal,
   });

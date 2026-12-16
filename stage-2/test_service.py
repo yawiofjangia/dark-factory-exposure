@@ -63,10 +63,12 @@ class RunningService:
                 self.process.wait(timeout=5)
             self.process.stdout.close()
 
-    def call(self, method, path, token=None, body=None, key=None, raw=None):
+    def call(self, method, path, token=None, body=None, key=None, raw=None, token_encoding=None):
         headers = {}
         if token is not None:
-            headers["Authorization"] = f"Bearer {token}"
+            headers["Authorization"] = b"Bearer " + token if isinstance(token, bytes) else f"Bearer {token}"
+        if token_encoding is not None:
+            headers["X-Exposure-Token-Encoding"] = token_encoding
         if key is not None:
             headers["Idempotency-Key"] = key
         if body is not None:
@@ -150,6 +152,31 @@ class ServiceTest(unittest.TestCase):
         huge_day = 10 ** 80
         self.assertEqual(self.post("/plans", "ops", day=huge_day, slots=0)[1]["plan"]["day"], huge_day)
         self.error(self.post("/plans", "ops", day=1, slots=0), 409, "stale_time")
+
+    def test_unicode_bearer_uses_the_exact_utf8_identity(self):
+        token = "ops-é界"
+        encoded = token.encode("utf-8")
+        similar = "ops-e\u0301界".encode("utf-8")
+        fixture = {
+            **FIXTURE,
+            "ops_token": token,
+            "scanner_token": encoded.decode("latin-1"),
+            "feed_token": similar.decode("latin-1"),
+        }
+        self.assertEqual(self.call("POST", "/_test/reset", body=fixture), (204, None))
+        self.assertEqual(self.call("GET", "/summary", encoded)[0], 200)
+        self.error(self.call("POST", "/plans", similar, raw="{"), 401, "unauthenticated")
+        self.error(self.call("POST", "/plans", fixture["scanner_token"].encode("utf-8"), raw="{"),
+                   403, "forbidden")
+        self.error(self.call("POST", "/plans", encoded, raw="{"), 422, "validation_failed")
+        self.assertEqual(self.call("POST", "/_test/reset", body={**FIXTURE, "ops_token": "ops-é"}), (204, None))
+        self.assertEqual(self.call("GET", "/summary", "ops-é".encode("utf-8"))[0], 200)
+        self.assertEqual(self.call("GET", "/summary", "ops-é".encode("latin-1"))[0], 200)
+        raw_space = base64.b64encode("ops-é ".encode("utf-8"))
+        self.error(self.call("GET", "/summary", raw_space, token_encoding="base64"), 401, "unauthenticated")
+        self.assertEqual(self.call("POST", "/_test/reset", body={**FIXTURE, "ops_token": "ops-é "}), (204, None))
+        self.assertEqual(self.call("GET", "/summary", raw_space, token_encoding="base64")[0], 200)
+        self.error(self.call("GET", "/summary", "not!base64", token_encoding="base64"), 401, "unauthenticated")
 
     def test_exposure_lifecycle_visibility_and_risk(self):
         for version in ("1.9.0", "1.10.0", "2.0.0"):

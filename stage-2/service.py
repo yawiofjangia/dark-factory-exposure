@@ -191,16 +191,17 @@ class State:
         self.requests = {}
         self.summary_cache = None
 
-    def actor(self, authorization):
+    def actor(self, authorization, encoding=None):
         scheme, _, token = authorization.partition(" ")
         if scheme.lower() == "bearer":
-            if token in self.owners:
-                return self.owners[token]
-            # HTTP headers may carry UTF-8 bytes exposed as Latin-1 by the server.
+            # The HTTP parser exposes wire bytes as Latin-1. Prefer an exact UTF-8
+            # interpretation so those bytes cannot select a different caller.
             try:
-                token = token.encode("latin-1").decode("utf-8")
-            except UnicodeError:
-                pass
+                wire = base64.b64decode(token, validate=True) if encoding == "base64" else token.encode("latin-1")
+                token = wire.decode("utf-8")
+            except ValueError:
+                if encoding == "base64":
+                    token = ""
             if token in self.owners:
                 return self.owners[token]
         raise Rejection(401, "unauthenticated", "A known bearer token is required.")
@@ -634,10 +635,10 @@ class Store:
                 with self.lock:
                     if path == "/_test/export":
                         return 200, self.export()
-                    actor = self.state.actor(headers.get("Authorization", ""))
+                    actor = self.state.actor(headers.get("Authorization", ""), headers.get("X-Exposure-Token-Encoding"))
                     return self.state.get(path, url.query, actor)
             with self.write_lock, self.lock:
-                actor = self.state.actor(headers.get("Authorization", ""))
+                actor = self.state.actor(headers.get("Authorization", ""), headers.get("X-Exposure-Token-Encoding"))
                 key = headers.get("Idempotency-Key")
                 if len(headers.get_all("Idempotency-Key", [])) > 1:
                     key = None
