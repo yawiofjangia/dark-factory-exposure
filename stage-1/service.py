@@ -1,3 +1,5 @@
+import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -5,8 +7,11 @@ import logging
 import math
 import os
 import re
+import secrets
 import sqlite3
 import sys
+import tempfile
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock
@@ -21,7 +26,9 @@ from domain import (
 if hasattr(sys, "set_int_max_str_digits"):
     sys.set_int_max_str_digits(0)
 
-FORMAT = "exposure-stage-1"
+FORMAT = "exposure-stage-1-signed-v1"
+SIGNING_CONTEXT = FORMAT.encode("ascii") + b"\0"
+SIGNING_KEY_BYTES = 32
 HEX_DIGEST = re.compile(r"[0-9a-f]{64}")
 DECIMAL = re.compile(r"[0-9]+")
 
@@ -32,8 +39,28 @@ def json_text(value, *, sort_keys=False):
     )
 
 
-def digest(value):
-    return hashlib.sha256(json_text(value, sort_keys=True).encode("ascii")).hexdigest()
+def signing_key(filename, shared_file):
+    path = Path(shared_file) if shared_file else Path(f"{filename}.export-key")
+    if not shared_file and not path.exists():
+        # Publish a fully written key atomically, even if two processes start together.
+        with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".export-key") as candidate:
+            candidate.write(secrets.token_bytes(SIGNING_KEY_BYTES))
+            candidate.flush()
+            os.fsync(candidate.fileno())
+            try:
+                os.link(candidate.name, path)
+            except FileExistsError:
+                pass
+    key = path.read_bytes()
+    if len(key) != SIGNING_KEY_BYTES:
+        raise ValueError("Expected a 32-byte state-transfer key file.")
+    return key
+
+
+def sign(key, payload):
+    mac = hmac.new(key, SIGNING_CONTEXT, "sha256")
+    mac.update(payload)
+    return mac.hexdigest()
 
 
 def object_from_pairs(pairs):
@@ -95,7 +122,14 @@ def allowed(condition):
 
 
 def valid_key(key):
-    return isinstance(key, str) and 1 <= len(key) <= 200
+    if not isinstance(key, str):
+        return False
+    # The HTTP parser maps each wire byte to a Latin-1 code point.
+    try:
+        characters = key.encode("latin-1").decode("utf-8")
+    except UnicodeError:
+        characters = key
+    return 1 <= len(characters) <= 200
 
 
 class State:
@@ -221,8 +255,9 @@ class State:
         operation, role, target = route(path, POST_ROUTES)
         allowed(actor[0] == role)
         request_id = actor, key
-        prior = self.requests.get(request_id) if valid_key(key) else None
-        fingerprint = json_text([path, body, malformed], sort_keys=True) if valid_key(key) else None
+        has_key = valid_key(key)
+        prior = self.requests.get(request_id) if has_key else None
+        fingerprint = json_text([path, body, malformed], sort_keys=True) if has_key else None
         try:
             if operation == "exploited":
                 self.advisory(target)
@@ -231,7 +266,7 @@ class State:
             if malformed:
                 invalid("Malformed JSON body.")
             parsed = validate(operation, body)
-            if not valid_key(key):
+            if not has_key:
                 invalid("Expected an Idempotency-Key of 1 to 200 characters.")
             if prior is not None:
                 if fingerprint != prior[0]:
@@ -245,7 +280,7 @@ class State:
             self.day = body["day"]
         except Rejection as rejection:
             result = rejection.status, rejection.body
-        record = valid_key(key) and prior is None
+        record = has_key and prior is None
         if record:
             self.requests[request_id] = fingerprint, result
         return result, record
@@ -382,9 +417,11 @@ def replay(initial, events):
 
 
 class Store:
-    def __init__(self, filename):
+    def __init__(self, filename, shared_key_file=None):
         Path(filename).parent.mkdir(parents=True, exist_ok=True)
+        self.signing_key = signing_key(filename, shared_key_file)
         self.lock = Lock()
+        self.export_cache = None
         self.db = sqlite3.connect(filename, check_same_thread=False)
         self.db.execute("PRAGMA journal_mode = WAL")
         self.db.execute("PRAGMA synchronous = FULL")
@@ -397,38 +434,54 @@ class Store:
     def reload(self):
         row = self.db.execute("SELECT payload FROM baseline").fetchone()
         initial = json.loads(row[0]) if row else None
-        self.state = replay(initial, self.events())
+        self.state = replay(initial, (json.loads(row) for row in self.event_rows()))
+        self.export_cache = None
 
-    def events(self):
-        return [json.loads(row[0]) for row in self.db.execute("SELECT payload FROM events ORDER BY seq")]
+    def event_rows(self):
+        for row in self.db.execute("SELECT payload FROM events ORDER BY seq"):
+            yield row[0]
 
-    def replace(self, state, events):
+    def replace(self, state, event_rows):
         with self.db:
             self.db.execute("DELETE FROM baseline")
             self.db.execute("DELETE FROM events")
             self.db.execute("INSERT INTO baseline VALUES (?)", (json_text(state.initial),))
             self.db.executemany("INSERT INTO events (payload) VALUES (?)",
-                                ((json_text(event),) for event in events))
+                                ((row,) for row in event_rows))
         self.state = state
+        self.export_cache = None
 
     def export(self):
-        payload = {"format": FORMAT, "reset": self.state.initial, "events": self.events()}
-        return {**payload, "digest": digest(payload)}
+        if self.export_cache is None:
+            # Each SQLite row already contains one compact, ASCII JSON value.
+            journal = json_text(self.state.initial) + "\n" + "\n".join(self.event_rows())
+            payload = zlib.compress(journal.encode("ascii"), level=1)
+            self.export_cache = {
+                "format": FORMAT,
+                "payload": base64.b64encode(payload).decode("ascii"),
+                "signature": sign(self.signing_key, payload),
+            }
+        return self.export_cache
 
     def import_state(self, document):
-        if not isinstance(document, dict) or document.keys() != {"format", "reset", "events", "digest"}:
+        if not isinstance(document, dict) or document.keys() != {"format", "payload", "signature"}:
             invalid("Expected an Exposure export document.")
-        checksum = document["digest"]
-        payload = {key: value for key, value in document.items() if key != "digest"}
-        if (document["format"] != FORMAT or not isinstance(document["events"], list)
-                or not isinstance(checksum, str) or not HEX_DIGEST.fullmatch(checksum)
-                or not hmac.compare_digest(checksum, digest(payload))):
+        signature = document["signature"]
+        if (document["format"] != FORMAT or not isinstance(document["payload"], str)
+                or not isinstance(signature, str) or not HEX_DIGEST.fullmatch(signature)):
             invalid("Invalid Exposure export document.")
         try:
-            state = replay(document["reset"], document["events"])
-        except Rejection:
+            payload = base64.b64decode(document["payload"], validate=True)
+        except (binascii.Error, ValueError):
+            invalid("Invalid Exposure export payload.")
+        if not hmac.compare_digest(signature, sign(self.signing_key, payload)):
+            invalid("The export signature could not be verified.")
+        try:
+            baseline, *event_rows = zlib.decompress(payload).decode("ascii").splitlines()
+            state = replay(json.loads(baseline), (json.loads(row) for row in event_rows))
+        except (Rejection, ValueError, zlib.error):
             invalid("Invalid Exposure export journal.")
-        self.replace(state, document["events"])
+        self.replace(state, event_rows)
 
     def request(self, method, raw_path, headers, body, malformed):
         try:
@@ -462,6 +515,7 @@ class Store:
                     except sqlite3.Error:
                         self.reload()
                         raise
+                    self.export_cache = None
                 return result
         except Rejection as rejection:
             return rejection.status, rejection.body
@@ -514,7 +568,10 @@ class Server(ThreadingHTTPServer):
 
 
 if __name__ == "__main__":
-    store = Store(os.environ.get("EXPOSURE_DB", "exposure.sqlite3"))
+    store = Store(
+        os.environ.get("EXPOSURE_DB", "exposure.sqlite3"),
+        os.environ.get("EXPOSURE_EXPORT_KEY_FILE"),
+    )
     with Server(("0.0.0.0", int(os.environ.get("PORT", "8080"))), store) as server:
         print(server.server_port, flush=True)
         server.serve_forever()

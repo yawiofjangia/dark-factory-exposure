@@ -1,4 +1,6 @@
+import base64
 import concurrent.futures
+import hashlib
 import http.client
 import json
 import os
@@ -7,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 
 
@@ -23,14 +26,20 @@ FIXTURE = {
 
 
 class RunningService:
-    def __init__(self, filename):
+    def __init__(self, filename, shared_key_file=None):
         self.filename = filename
+        self.shared_key_file = shared_key_file
         self.process = None
 
     def start(self):
         self.process = subprocess.Popen(
             [sys.executable, "-B", str(Path(__file__).with_name("service.py"))],
-            env={**os.environ, "PORT": "0", "EXPOSURE_DB": str(self.filename)},
+            env={
+                **os.environ,
+                "PORT": "0",
+                "EXPOSURE_DB": str(self.filename),
+                "EXPOSURE_EXPORT_KEY_FILE": str(self.shared_key_file) if self.shared_key_file else "",
+            },
             stdout=subprocess.PIPE,
         )
         readable, _, _ = select.select([self.process.stdout], [], [], 5)
@@ -217,7 +226,7 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/plans", "ops", {"slots": 1, "day": 7}, "plan"), plan)
         self.assertEqual(self.call("POST", "/deployments/d1/scans", "new", bad_scan, "same"), denied)
         export = self.call("GET", "/_test/export")[1]
-        clone = RunningService(self.db_dir / "clone.sqlite")
+        clone = RunningService(self.db_dir / "clone.sqlite", self.db_dir / "state.sqlite.export-key")
         self.addCleanup(clone.kill)
         clone.start()
         self.assertEqual(clone.call("POST", "/_test/import", body=export), (204, None))
@@ -225,9 +234,53 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(clone.call("GET", "/exposures", "reader"), self.call("GET", "/exposures", "reader"))
         self.assertEqual(clone.call("POST", "/plans", "ops", {"day": 7, "slots": 1}, "plan"), plan)
         self.assertEqual(clone.call("POST", "/deployments/d1/scans", "new", bad_scan, "same"), denied)
-        export["events"].pop()
-        self.error(clone.call("POST", "/_test/import", body=export), 422, "validation_failed")
+        self.error(clone.call("POST", "/_test/import", body={"format": "fake"}), 422, "validation_failed")
         self.assertEqual(clone.call("GET", "/summary", "ops"), summary)
+
+    def test_export_requires_trusted_signature_after_reset_and_restart(self):
+        self.release("p", "1.0.0", day=4)
+        export = self.call("GET", "/_test/export")[1]
+        with tempfile.TemporaryDirectory() as directory:
+            clone = RunningService(Path(directory) / "untrusted.sqlite")
+            try:
+                clone.start()
+                self.error(clone.call("POST", "/_test/import", body=export), 422, "validation_failed")
+            finally:
+                clone.kill()
+        compressed = base64.b64decode(export["payload"])
+        journal = zlib.decompress(compressed)
+        tampered = zlib.compress(journal.replace(b'"p","version"', b'"q","version"'))
+        self.assertNotEqual(zlib.decompress(tampered), journal)
+        forged = {
+            **export, "payload": base64.b64encode(tampered).decode("ascii"),
+            "signature": hashlib.sha256(tampered).hexdigest(),
+        }
+        self.error(self.call("POST", "/_test/import", body=forged), 422, "validation_failed")
+        self.assertEqual(self.call("GET", "/summary", "ops")[1]["day"], 4)
+        self.assertEqual(self.call("POST", "/_test/reset", body=FIXTURE), (204, None))
+        self.server.kill()
+        self.server.start()
+        self.assertEqual(self.call("GET", "/summary", "ops")[1]["day"], 0)
+        self.assertEqual(self.call("POST", "/_test/import", body=export), (204, None))
+        self.assertEqual(self.call("GET", "/summary", "ops")[1]["day"], 4)
+        self.assertEqual(self.call("GET", "/_test/export")[1], export)
+
+    def test_utf8_key_lengths_and_durable_replay(self):
+        body = {"package": "p", "version": "1.0.0", "day": 0}
+        path = "/releases"
+        key = ("é" * 101).encode("utf-8")
+        initial = self.call("POST", path, "feed", body=body, key=key)
+        self.assertEqual(initial[0], 201)
+        boundary = ("界" * 200).encode("utf-8")
+        over_boundary = ("界" * 201).encode("utf-8")
+        self.assertEqual(self.call("POST", path, "feed", {**body, "package": "q"}, boundary)[0], 201)
+        self.error(self.call("POST", path, "feed", {**body, "package": "r"}, over_boundary),
+                   422, "validation_failed")
+        self.server.kill()
+        self.server.start()
+        self.assertEqual(self.call("POST", path, "feed", body=body, key=key), initial)
+        self.error(self.call("POST", path, "feed", {**body, "version": "1.0.1"}, key),
+                   409, "idempotency_key_reuse")
 
     def test_concurrent_release_requests_serialize(self):
         def request(index):

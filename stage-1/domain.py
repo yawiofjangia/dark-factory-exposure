@@ -1,6 +1,7 @@
 import re
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 
 ID = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
@@ -53,7 +54,14 @@ def array(value, name):
 
 
 def version(value):
-    return tuple(map(int, string(value, "version", VERSION).split(".")))
+    return parse_version(string(value, "version"))
+
+
+@lru_cache(maxsize=4096)
+def parse_version(value):
+    if not VERSION.fullmatch(value):
+        invalid("Invalid version.")
+    return tuple(map(int, value.split(".")))
 
 
 def version_text(value):
