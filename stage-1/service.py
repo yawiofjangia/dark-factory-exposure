@@ -12,7 +12,9 @@ import sqlite3
 import sys
 import tempfile
 import zlib
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import chain
 from pathlib import Path
 from threading import Lock
 from urllib.parse import parse_qsl, unquote, urlsplit
@@ -130,6 +132,10 @@ def valid_key(key):
     except UnicodeError:
         characters = key
     return 1 <= len(characters) <= 200
+
+
+def request_fingerprint(path, body, malformed):
+    return json_text([path, body, malformed], sort_keys=True)
 
 
 class State:
@@ -251,13 +257,12 @@ class State:
         }
         return self.summary_cache
 
-    def submit(self, actor, key, path, body, malformed, saved_upgrades=None):
+    def submit(self, actor, key, path, body, malformed, saved_upgrades=None, journal_row=None):
         operation, role, target = route(path, POST_ROUTES)
         allowed(actor[0] == role)
         request_id = actor, key
         has_key = valid_key(key)
         prior = self.requests.get(request_id) if has_key else None
-        fingerprint = json_text([path, body, malformed], sort_keys=True) if has_key else None
         try:
             if operation == "exploited":
                 self.advisory(target)
@@ -269,9 +274,14 @@ class State:
             if not has_key:
                 invalid("Expected an Idempotency-Key of 1 to 200 characters.")
             if prior is not None:
-                if fingerprint != prior[0]:
+                saved, from_journal, response = prior
+                if from_journal:
+                    _, _, saved_path, saved_body, saved_malformed, _ = json.loads(saved)
+                    saved = request_fingerprint(saved_path, saved_body, saved_malformed)
+                    self.requests[request_id] = saved, False, response
+                if request_fingerprint(path, body, malformed) != saved:
                     conflict("idempotency_key_reuse", "The key was used for another request.")
-                return prior[1], False
+                return response, False
             if body["day"] < self.day:
                 conflict("stale_time", "The request day is earlier than the accepted day.")
             result = self.mutate(operation, target, body, parsed, saved_upgrades)
@@ -282,7 +292,10 @@ class State:
             result = rejection.status, rejection.body
         record = has_key and prior is None
         if record:
-            self.requests[request_id] = fingerprint, result
+            if journal_row is None:
+                self.requests[request_id] = request_fingerprint(path, body, malformed), False, result
+            else:
+                self.requests[request_id] = journal_row, True, result
         return result, record
 
     def matches(self, package, current):
@@ -336,10 +349,13 @@ class State:
                     continue
                 affected = self.matches(package, current)
                 before = self.matches(package, previous)
-                for advisory_id in before - affected:
-                    del deployment.exposures[advisory_id]
-                for advisory_id in affected - before:
-                    deployment.exposures[advisory_id] = day
+                closed = before - affected
+                if len(closed) == len(deployment.exposures):
+                    deployment.exposures.clear()
+                else:
+                    for advisory_id in closed:
+                        del deployment.exposures[advisory_id]
+                deployment.exposures.update(dict.fromkeys(affected - before, day))
             deployment.packages = parsed
             deployment.last_scan_day = day
             return 200, {"deployment": deployment.view()}
@@ -387,9 +403,10 @@ def validate_saved_upgrades(state, body, upgrades):
         seen.add((deployment_id, package))
 
 
-def replay(initial, events):
+def replay(initial, event_rows):
     state = State(initial)
-    for event in events:
+    for row in event_rows:
+        event = json.loads(row)
         if not isinstance(event, list) or len(event) != 6:
             invalid("Invalid journal event.")
         actor, key, path, body, malformed, upgrades = event
@@ -408,7 +425,7 @@ def replay(initial, events):
                 invalid("Invalid saved plan event.")
             validate("plan", body)
             validate_saved_upgrades(state, body, upgrades)
-        result, recorded = state.submit(tuple(actor), key, path, body, malformed, upgrades)
+        result, recorded = state.submit(tuple(actor), key, path, body, malformed, upgrades, row)
         if not recorded:
             invalid("Duplicate journal event.")
         if operation == "plan" and (result[0] == 201) != (upgrades is not None):
@@ -419,7 +436,10 @@ def replay(initial, events):
 class Store:
     def __init__(self, filename, shared_key_file=None):
         Path(filename).parent.mkdir(parents=True, exist_ok=True)
+        self.filename = filename
         self.signing_key = signing_key(filename, shared_key_file)
+        self.import_lock = Lock()
+        self.write_lock = Lock()
         self.lock = Lock()
         self.export_cache = None
         self.db = sqlite3.connect(filename, check_same_thread=False)
@@ -428,34 +448,65 @@ class Store:
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS baseline (payload TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS checkpoint (payload BLOB NOT NULL);
         """)
+        self.export_db = sqlite3.connect(filename, check_same_thread=False)
+        self.export_db.execute("PRAGMA query_only = ON")
         self.reload()
 
     def reload(self):
         row = self.db.execute("SELECT payload FROM baseline").fetchone()
         initial = json.loads(row[0]) if row else None
-        self.state = replay(initial, (json.loads(row) for row in self.event_rows()))
+        checkpoint = self.checkpoint(self.db)
+        rows = zlib.decompress(checkpoint).decode("ascii").splitlines()[1:] if checkpoint else ()
+        self.state = replay(initial, chain(rows, self.event_rows(self.db)))
         self.export_cache = None
 
-    def event_rows(self):
-        for row in self.db.execute("SELECT payload FROM events ORDER BY seq"):
+    def event_rows(self, connection):
+        for row in connection.execute("SELECT payload FROM events ORDER BY seq"):
             yield row[0]
 
-    def replace(self, state, event_rows):
-        with self.db:
-            self.db.execute("DELETE FROM baseline")
-            self.db.execute("DELETE FROM events")
-            self.db.execute("INSERT INTO baseline VALUES (?)", (json_text(state.initial),))
-            self.db.executemany("INSERT INTO events (payload) VALUES (?)",
-                                ((row,) for row in event_rows))
-        self.state = state
-        self.export_cache = None
+    def checkpoint(self, connection):
+        row = connection.execute("SELECT payload FROM checkpoint").fetchone()
+        return row[0] if row else None
+
+    def replace(self, state, checkpoint=None, export=None):
+        with closing(sqlite3.connect(self.filename)) as replacement:
+            replacement.execute("PRAGMA synchronous = FULL")
+            replacement.execute("PRAGMA wal_autocheckpoint = 0")
+            with self.write_lock, replacement:
+                replacement.execute("DELETE FROM baseline")
+                replacement.execute("DELETE FROM events")
+                replacement.execute("DELETE FROM checkpoint")
+                replacement.execute("INSERT INTO baseline VALUES (?)", (json_text(state.initial),))
+                if checkpoint is not None:
+                    replacement.execute("INSERT INTO checkpoint VALUES (?)", (checkpoint,))
+                # Readers see the old state until the durable commit and state swap.
+                with self.lock:
+                    replacement.commit()
+                    previous = self.state
+                    self.state = state
+                    self.export_cache = export
+            # Retire the old state and compact the WAL outside both request locks.
+            del previous
+            try:
+                replacement.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            except sqlite3.Error:
+                logging.exception("Could not checkpoint the published journal")
 
     def export(self):
         if self.export_cache is None:
-            # Each SQLite row already contains one compact, ASCII JSON value.
-            journal = json_text(self.state.initial) + "\n" + "\n".join(self.event_rows())
-            payload = zlib.compress(journal.encode("ascii"), level=1)
+            checkpoint = self.checkpoint(self.export_db)
+            tail = "\n".join(self.event_rows(self.export_db)).encode("ascii")
+            if checkpoint is not None and not tail:
+                payload = checkpoint
+            else:
+                if checkpoint is None:
+                    journal = json_text(self.state.initial).encode("ascii") + b"\n" + tail
+                else:
+                    journal = zlib.decompress(checkpoint)
+                    journal = journal.rstrip(b"\n") + b"\n" + tail
+                payload = zlib.compress(journal, level=1)
             self.export_cache = {
                 "format": FORMAT,
                 "payload": base64.b64encode(payload).decode("ascii"),
@@ -476,31 +527,34 @@ class Store:
             invalid("Invalid Exposure export payload.")
         if not hmac.compare_digest(signature, sign(self.signing_key, payload)):
             invalid("The export signature could not be verified.")
-        try:
-            baseline, *event_rows = zlib.decompress(payload).decode("ascii").splitlines()
-            state = replay(json.loads(baseline), (json.loads(row) for row in event_rows))
-        except (Rejection, ValueError, zlib.error):
-            invalid("Invalid Exposure export journal.")
-        self.replace(state, event_rows)
+        with self.import_lock:
+            try:
+                baseline, *event_rows = zlib.decompress(payload).decode("ascii").splitlines()
+                state = replay(json.loads(baseline), event_rows)
+            except (Rejection, ValueError, zlib.error):
+                invalid("Invalid Exposure export journal.")
+            self.replace(state, payload, document)
 
     def request(self, method, raw_path, headers, body, malformed):
         try:
-            with self.lock:
-                url = urlsplit(raw_path)
-                path = url.path
-                if method == "GET" and path == "/_test/export":
-                    return 200, self.export()
-                if method == "POST" and path in ("/_test/reset", "/_test/import"):
-                    if malformed or body is None:
-                        invalid("Expected a JSON object.")
-                    if path == "/_test/reset":
-                        self.replace(State(body), [])
-                    else:
-                        self.import_state(body)
-                    return 204, None
-                actor = self.state.actor(headers.get("Authorization", ""))
-                if method == "GET":
+            url = urlsplit(raw_path)
+            path = url.path
+            if method == "POST" and path in ("/_test/reset", "/_test/import"):
+                if malformed or body is None:
+                    invalid("Expected a JSON object.")
+                if path == "/_test/reset":
+                    self.replace(State(body))
+                else:
+                    self.import_state(body)
+                return 204, None
+            if method == "GET":
+                with self.lock:
+                    if path == "/_test/export":
+                        return 200, self.export()
+                    actor = self.state.actor(headers.get("Authorization", ""))
                     return self.state.get(path, url.query, actor)
+            with self.write_lock, self.lock:
+                actor = self.state.actor(headers.get("Authorization", ""))
                 key = headers.get("Idempotency-Key")
                 if len(headers.get_all("Idempotency-Key", [])) > 1:
                     key = None

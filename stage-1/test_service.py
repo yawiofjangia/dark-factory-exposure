@@ -11,6 +11,10 @@ import tempfile
 import unittest
 import zlib
 from pathlib import Path
+from threading import Event, Thread
+from unittest.mock import patch
+
+import service
 
 
 FIXTURE = {
@@ -262,8 +266,20 @@ class ServiceTest(unittest.TestCase):
         self.server.start()
         self.assertEqual(self.call("GET", "/summary", "ops")[1]["day"], 0)
         self.assertEqual(self.call("POST", "/_test/import", body=export), (204, None))
+        self.server.kill()
+        self.server.start()
         self.assertEqual(self.call("GET", "/summary", "ops")[1]["day"], 4)
         self.assertEqual(self.call("GET", "/_test/export")[1], export)
+        body = {"day": 8, "package": "q", "version": "1.0.0"}
+        newer = self.call("POST", "/releases", "feed", body, "tail")
+        self.assertEqual(newer[0], 201)
+        updated = self.call("GET", "/_test/export")[1]
+        self.server.kill()
+        self.server.start()
+        self.assertEqual(self.call("GET", "/summary", "ops")[1]["day"], 8)
+        self.assertEqual(self.call("POST", "/releases", "feed", body, "tail"), newer)
+        self.assertEqual(self.call("POST", "/_test/import", body=updated), (204, None))
+        self.assertEqual(self.call("GET", "/_test/export")[1], updated)
 
     def test_utf8_key_lengths_and_durable_replay(self):
         body = {"package": "p", "version": "1.0.0", "day": 0}
@@ -294,6 +310,58 @@ class ServiceTest(unittest.TestCase):
         self.assertTrue(all(result == results[index % 2] for index, result in enumerate(results)))
         self.error(next(result for result in results if result[0] == 409), 409, "already_released")
         self.assertEqual(self.call("GET", "/summary", "ops")[1]["day"], 7)
+
+
+class ImportConcurrencyTest(unittest.TestCase):
+    def test_live_reads_and_writes_complete_before_import_publication(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = service.Store(Path(tmp) / "state.sqlite")
+            self.addCleanup(store.db.close)
+            self.addCleanup(store.export_db.close)
+            server = service.Server(("127.0.0.1", 0), store)
+            serving = Thread(target=server.serve_forever)
+            serving.start()
+            try:
+                client = RunningService(None)
+                client.port = server.server_port
+                call = client.call
+                self.assertEqual(call("POST", "/_test/reset", body=FIXTURE), (204, None))
+                retained = {"day": 4, "package": "retained", "version": "1.0.0"}
+                first = call("POST", "/releases", "feed", retained, "retained")
+                self.assertEqual(first[0], 201)
+                snapshot = call("GET", "/_test/export")[1]
+                self.assertEqual(call("POST", "/plans", "ops", {"day": 8, "slots": 0}, "live")[0], 201)
+                paused, proceed = Event(), Event()
+                replay = service.replay
+
+                def slow_replay(*args):
+                    paused.set()
+                    if not proceed.wait(timeout=5):
+                        raise RuntimeError("The import test did not release replay.")
+                    return replay(*args)
+
+                with patch.object(service, "replay", slow_replay):
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                        incoming = pool.submit(call, "POST", "/_test/import", body=snapshot)
+                        try:
+                            self.assertTrue(paused.wait(timeout=3))
+                            self.assertEqual(call("GET", "/summary", "ops")[1]["day"], 8)
+                            later = {"day": 9, "package": "later", "version": "1.0.0"}
+                            self.assertEqual(call("POST", "/releases", "feed", later, "later")[0], 201)
+                            self.assertEqual(call("GET", "/summary", "ops")[1]["day"], 9)
+                            self.assertNotEqual(call("GET", "/_test/export")[1], snapshot)
+                            self.assertFalse(incoming.done())
+                        finally:
+                            proceed.set()
+                        self.assertEqual(incoming.result(timeout=3), (204, None))
+                self.assertEqual(call("GET", "/summary", "ops")[1]["day"], 4)
+                self.assertEqual(call("GET", "/_test/export")[1], snapshot)
+                self.assertEqual(call("POST", "/releases", "feed", retained, "retained"), first)
+                self.assertEqual(call("POST", "/releases", "feed", {**later, "day": 5}, "later")[0], 201)
+            finally:
+                server.shutdown()
+                serving.join()
+                server.server_close()
 
 
 if __name__ == "__main__":

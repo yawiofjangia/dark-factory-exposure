@@ -7,6 +7,16 @@ from functools import lru_cache
 ID = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 PACKAGE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 VERSION = re.compile(r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}")
+SCAN_FIELDS = frozenset(("package", "version"))
+REQUEST_FIELDS = {
+    "release": (("package", "version"), ()),
+    "advisory": (("advisory_id", "package", "ranges", "severity", "likelihood"), ()),
+    "exploited": ((), ()),
+    "scan": (("packages",), ()),
+    "change": ((), ("criticality", "windows")),
+    "token": (("token",), ("role", "team_id")),
+    "plan": (("slots",), ()),
+}
 
 
 class Rejection(Exception):
@@ -64,6 +74,7 @@ def parse_version(value):
     return tuple(map(int, value.split(".")))
 
 
+@lru_cache(maxsize=4096)
 def version_text(value):
     return ".".join(map(str, value))
 
@@ -104,15 +115,7 @@ def reset_data(body):
 
 
 def validate(operation, body):
-    required, optional = {
-        "release": (("package", "version"), ()),
-        "advisory": (("advisory_id", "package", "ranges", "severity", "likelihood"), ()),
-        "exploited": ((), ()),
-        "scan": (("packages",), ()),
-        "change": ((), ("criticality", "windows")),
-        "token": (("token",), ("role", "team_id")),
-        "plan": (("slots",), ()),
-    }[operation]
+    required, optional = REQUEST_FIELDS[operation]
     fields(body, required + ("day",), optional)
     integer(body["day"], "day", 0)
     if operation == "release":
@@ -138,7 +141,8 @@ def validate(operation, body):
     if operation == "scan":
         packages = {}
         for row in array(body["packages"], "packages"):
-            fields(row, ("package", "version"))
+            if not isinstance(row, dict) or row.keys() != SCAN_FIELDS:
+                fields(row, SCAN_FIELDS)
             package = string(row["package"], "package", PACKAGE)
             if package in packages:
                 invalid("Duplicate package.")
@@ -180,12 +184,18 @@ class Deployment:
             "team_id": self.team_id,
             "criticality": self.criticality,
             "windows": self.windows,
-            "packages": [
-                {"package": package, "version": version_text(value)}
-                for package, value in sorted(self.packages.items())
-            ],
+            "packages": package_view(tuple(sorted(self.packages.items()))),
             "last_scan_day": self.last_scan_day,
         }
+
+
+@lru_cache(maxsize=512)
+def package_view(packages):
+    # Historical scan receipts share the same read-only package data when it repeats.
+    return [
+        {"package": package, "version": version_text(value)}
+        for package, value in packages
+    ]
 
 
 @dataclass
