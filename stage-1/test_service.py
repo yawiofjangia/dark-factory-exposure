@@ -4,6 +4,7 @@ import hashlib
 import http.client
 import json
 import os
+import random
 import select
 import subprocess
 import sys
@@ -362,6 +363,22 @@ class ImportConcurrencyTest(unittest.TestCase):
                 server.shutdown()
                 serving.join()
                 server.server_close()
+
+
+class JournalStreamTest(unittest.TestCase):
+    def test_rows_cross_input_and_output_chunk_boundaries(self):
+        rows = [
+            b"null",
+            b'"' + b"a" * (3 * service.JOURNAL_OUTPUT_CHUNK) + b'"',
+            b'"' + random.Random(0).randbytes(120_000).hex().encode("ascii") + b'"',
+            b"[]",
+        ]
+        for ending in (b"", b"\n"):
+            payload = zlib.compress(b"\n".join(rows) + ending)
+            self.assertEqual(list(service.journal_lines(payload)), rows)
+            for malformed in (payload[:-1], payload + b"trailing"):
+                with self.assertRaises(zlib.error):
+                    list(service.journal_lines(malformed))
 
 
 if __name__ == "__main__":

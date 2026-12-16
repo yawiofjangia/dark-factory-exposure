@@ -31,6 +31,8 @@ if hasattr(sys, "set_int_max_str_digits"):
 FORMAT = "exposure-stage-1-signed-v1"
 SIGNING_CONTEXT = FORMAT.encode("ascii") + b"\0"
 SIGNING_KEY_BYTES = 32
+JOURNAL_INPUT_CHUNK = 32 * 1024
+JOURNAL_OUTPUT_CHUNK = 256 * 1024
 HEX_DIGEST = re.compile(r"[0-9a-f]{64}")
 DECIMAL = re.compile(r"[0-9]+")
 
@@ -88,6 +90,24 @@ def decode_json(raw):
         raw.decode("utf-8"), object_pairs_hook=object_from_pairs, parse_constant=reject_constant,
         parse_float=finite_float,
     )
+
+
+def journal_lines(payload):
+    """Inflate signed journal rows without assembling the entire uncompressed history."""
+    inflater = zlib.decompressobj()
+    pending = b""
+    for offset in range(0, len(payload), JOURNAL_INPUT_CHUNK):
+        chunk = payload[offset:offset + JOURNAL_INPUT_CHUNK]
+        while chunk:
+            block = inflater.decompress(chunk, JOURNAL_OUTPUT_CHUNK)
+            chunk = inflater.unconsumed_tail
+            lines = (pending + block).split(b"\n")
+            pending = lines.pop()
+            yield from lines
+    if not inflater.eof or inflater.unused_data:
+        raise zlib.error("Incomplete or trailing data in journal stream")
+    if pending:
+        yield pending
 
 
 POST_ROUTES = {
@@ -458,7 +478,8 @@ class Store:
         row = self.db.execute("SELECT payload FROM baseline").fetchone()
         initial = json.loads(row[0]) if row else None
         checkpoint = self.checkpoint(self.db)
-        rows = zlib.decompress(checkpoint).decode("ascii").splitlines()[1:] if checkpoint else ()
+        rows = journal_lines(checkpoint) if checkpoint else iter(())
+        next(rows, None)
         self.state = replay(initial, chain(rows, self.event_rows(self.db)))
         self.export_cache = None
 
@@ -529,9 +550,9 @@ class Store:
             invalid("The export signature could not be verified.")
         with self.import_lock:
             try:
-                baseline, *event_rows = zlib.decompress(payload).decode("ascii").splitlines()
-                state = replay(json.loads(baseline), event_rows)
-            except (Rejection, ValueError, zlib.error):
+                event_rows = journal_lines(payload)
+                state = replay(json.loads(next(event_rows)), event_rows)
+            except (Rejection, StopIteration, ValueError, zlib.error):
                 invalid("Invalid Exposure export journal.")
             self.replace(state, payload, document)
 
@@ -622,6 +643,8 @@ class Server(ThreadingHTTPServer):
 
 
 if __name__ == "__main__":
+    # CPU-bound replay shares the interpreter with threads serving ordinary requests.
+    sys.setswitchinterval(0.001)
     store = Store(
         os.environ.get("EXPOSURE_DB", "exposure.sqlite3"),
         os.environ.get("EXPOSURE_EXPORT_KEY_FILE"),
