@@ -1,0 +1,15 @@
+{
+  "workspace": "/Users/qingshanfeihu/dark-factory/band-work",
+  "sessions": 4,
+  "models": {
+    "gpt-6.2-sol": {
+      "input": 1630724,
+      "cache_write": 0,
+      "cache_read": 192232085,
+      "output": 364797,
+      "first": "2026-12-16T05:24:53.658Z",
+      "last": "2026-12-16T07:07:29.083Z",
+      "sessions": 4
+    }
+  }
+}
